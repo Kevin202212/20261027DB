@@ -1,0 +1,90 @@
+name: lab-saas 部署自检
+
+on:
+  push:
+    branches: [MarVis, main]
+  workflow_dispatch:
+
+jobs:
+  deploy-and-test:
+    name: 解包部署 + 冒烟与加固测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: 拉取仓库
+        uses: actions/checkout@v4
+
+      - name: 解压交付包
+        run: |
+          set -euo pipefail
+          mkdir -p app
+          python3 -c "import glob,zipfile; f=sorted(glob.glob('*.zip'))[0]; zipfile.ZipFile(f).extractall('app'); print('已解压:', f)"
+          ls -la app
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: 版本与环境自检
+        working-directory: app
+        run: |
+          set -euo pipefail
+          echo "Node: $(node -v)"
+          echo "包版本: $(cat VERSION)"
+          node -e "const p=require('./package.json');console.log('package.json 版本:',p.version,'| 入口:',p.main||'server.js')"
+
+      - name: 真实启动服务并验证接口
+        working-directory: app
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          export PORT=8080 HOST=127.0.0.1 DEPLOY_MODE=cloud AUTH_SECRET=ci-secret
+          export DATA_DIR="$PWD/ci-data"
+          node server.js > logs/ci-server.log 2>&1 &
+          SERVER_PID=$!
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:8080/api/health" -o health.json 2>/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != "1" ]; then echo "服务未在 30 秒内就绪"; cat logs/ci-server.log; kill $SERVER_PID || true; exit 1; fi
+          echo "--- /api/health ---"
+          cat health.json
+          echo
+          echo "--- 首页 ---"
+          curl -fsS -o /dev/null -w "HTTP %{http_code}\n" "http://127.0.0.1:8080/"
+          echo "--- 管理员登录 ---"
+          curl -fsS -X POST "http://127.0.0.1:8080/api/auth/login" \
+            -H "Content-Type: application/json" \
+            -d '{"username":"admin","password":"admin123"}' -o login.json
+          node -e "const r=require('./login.json');console.log('登录成功:', r.success!==false && !!r.token, '| 用户:', (r.user&&r.user.username)||'n/a')"
+          echo "--- 服务日志 ---"
+          cat logs/ci-server.log
+          kill $SERVER_PID || true
+
+      - name: 冒烟测试（56 项）
+        working-directory: app
+        run: node test/smoke.mjs
+
+      - name: 加固与优化测试（44 项）
+        working-directory: app
+        run: node test/optimize.mjs
+
+      - name: 上传运行日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-saas-运行日志-node${{ matrix.node-version }}
+          path: |
+            app/logs/*.log
+            app/health.json
+            app/login.json
+          if-no-files-found: warn
+          retention-days: 7
